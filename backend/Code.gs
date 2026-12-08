@@ -11,6 +11,7 @@ function setup(){
 function doGet(){return result({ok:true,data:{service:'health-advocacy-lab',version:1}})}
 function result(o){return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON)}
 function doPost(e){
+ const p2=JSON.parse(e.postData.contents);if(String(p2.action||'').startsWith('team'))return teamPost(p2);
  let lock=LockService.getScriptLock();
  try{
  let p=JSON.parse(e.postData.contents);let c=String(p.cls),seat=String(p.seat),token=String(p.token||'');
@@ -61,4 +62,70 @@ function doPost(e){
  let plans={};rows('Plans').filter(r=>admin||(group&&String(r.v[1])===seat)).forEach(r=>plans[String(r.v[1])]=JSON.parse(r.v[2]));
  return result({ok:true,data:{members:all,notes,plans,group,limit:settings.limit,unlocked:settings.unlocked}});
  }catch(e){return result({ok:false,error:String(e.message||e)})}finally{if(lock.hasLock())lock.releaseLock()}
+}
+
+
+// V2: team-based classroom workflow. Legacy sheets are not modified.
+function teamPost(p){
+ let lock=null;
+ try{
+  const c=String(p.cls||''); if(!/^(809|81[0-8])$/.test(c))throw Error('班級錯誤');
+  const actions=['teamState','teamRegister','teamSave','teamAdmin'];
+  if(!actions.includes(p.action))throw Error('未知操作');
+  const props=PropertiesService.getScriptProperties();
+  const admin=p.action==='teamAdmin'||p.admin===true;
+  if(admin&&(!props.getProperty('TEACHER_PASSWORD')||p.password!==props.getProperty('TEACHER_PASSWORD')))throw Error('教師密碼錯誤');
+  const token=String(p.token||'');
+  if(!admin&&!/^[a-zA-Z0-9-]{20,80}$/.test(token))throw Error('登入資料錯誤');
+  const write=p.action!=='teamState';
+  if(write){lock=LockService.getScriptLock();if(!lock.tryLock(8000))throw Error('系統忙碌，請稍後再儲存');}
+  const ss=SpreadsheetApp.openById(props.getProperty('DB_ID'));
+  function sheet(n,h){let s=ss.getSheetByName(n);if(!s&&write){s=ss.insertSheet(n);s.appendRow(h);}return s;}
+  const sh=sheet('TeamsV2',['class','topic','token','data','updated']);
+  const cfg=sheet('TeamSettingsV2',['class','unlocked']);
+  function rows(s){return s?s.getDataRange().getValues().slice(1).map((v,i)=>({v,i:i+2})).filter(r=>String(r.v[0])===c):[];}
+  let teams=rows(sh).map(r=>({i:r.i,topic:String(r.v[1]),token:String(r.v[2]),data:JSON.parse(r.v[3])}));
+  let setting=rows(cfg)[0], unlocked=!!setting&&setting.v[1]===true;
+  const allowed=['A','B','C','D','F'], hats=['white','red','yellow','black','green','blue'];
+  let own=teams.find(t=>t.token===token);
+  function clean(t,max,required){if(typeof t!=='string'||t.length>max||(required&&!t.trim()))throw Error('內容格式或長度錯誤');return t.trim();}
+  function save(t){const values=[c,t.topic,t.token,JSON.stringify(t.data),new Date()];if(t.i)sh.getRange(t.i,1,1,5).setValues([values]);else{sh.appendRow(values);t.i=sh.getLastRow();teams.push(t);}}
+  if(p.action==='teamRegister'){
+   if(admin)throw Error('不支援操作');
+   const name=clean(p.name,30,true), topic=String(p.topic||'');
+   if(!allowed.includes(topic))throw Error('議題錯誤');
+   if(!Array.isArray(p.seats)||p.seats.length<1||p.seats.length>50)throw Error('請輸入組員座號');
+   const seats=p.seats.map(String);
+   if(seats.some(s=>!/^(?:[1-9]|[1-4][0-9]|50)$/.test(s))||new Set(seats).size!==seats.length)throw Error('組員座號須為1至50且不可重複');
+   if(own){if(own.topic!==topic||own.data.name!==name||JSON.stringify(own.data.seats)!==JSON.stringify(seats))throw Error('本裝置已登記小組，請重新登入');}
+   else{
+    if(teams.some(t=>t.topic===topic))throw Error('此議題已被其他小組選擇');
+    if(teams.some(t=>t.data.name===name))throw Error('組名已被使用');
+    if(teams.some(t=>t.data.seats.some(s=>seats.includes(s))))throw Error('已有組員座號登記於其他小組');
+    own={topic,token,data:{name,seats,notes:{},plan:[],submitted:false,planSubmitted:false}};save(own);
+   }
+  }
+  if(p.action==='teamSave'){
+   if(admin||!own)throw Error('請先登記小組');
+   if(p.kind==='notes'){
+    if(!p.notes||typeof p.notes!=='object')throw Error('分析資料錯誤');
+    let notes={};hats.forEach(h=>{notes[h]=clean(p.notes[h]||'',600,false)});
+    if(p.submit&&hats.some(h=>!notes[h]))throw Error('請完成六頂帽子的內容');
+    own.data.notes=notes;own.data.submitted=p.submit===true;save(own);
+   }else if(p.kind==='plan'){
+    if(!unlocked||!own.data.submitted)throw Error('尚未開放方案設計或六帽未提交');
+    if(!Array.isArray(p.plan)||p.plan.length!==8)throw Error('方案資料錯誤');
+    own.data.plan=p.plan.map(t=>clean(t,600,p.submit===true));own.data.planSubmitted=p.submit===true;save(own);
+   }else throw Error('未知儲存類型');
+  }
+  if(p.action==='teamAdmin'){
+   if(p.op==='unlock'){unlocked=p.value===true;if(setting)cfg.getRange(setting.i,1,1,2).setValues([[c,unlocked]]);else cfg.appendRow([c,unlocked]);}
+   else if(p.op==='remove'){let t=teams.find(t=>t.topic===p.topic);if(t){sh.deleteRow(t.i);teams=teams.filter(x=>x!==t);}}
+   else if(p.op==='reset'){teams.slice().reverse().forEach(t=>sh.deleteRow(t.i));if(setting)cfg.deleteRow(setting.i);teams=[];unlocked=false;}
+   else throw Error('未知管理操作');
+  }
+  function summary(t){return {topic:t.topic,name:t.data.name,seats:t.data.seats,progress:hats.filter(h=>String(t.data.notes[h]||'').trim()).length,submitted:t.data.submitted,planSubmitted:t.data.planSubmitted};}
+  function full(t){return Object.assign(summary(t),{notes:t.data.notes,plan:t.data.plan});}
+  return result({ok:true,data:{version:2,unlocked,occupied:teams.map(t=>t.topic),own:own?full(own):null,teams:admin?teams.map(full):unlocked&&own&&own.data.submitted?teams.filter(t=>t.data.submitted).map(full):[]}});
+ }catch(e){return result({ok:false,error:String(e.message||e)})}finally{if(lock&&lock.hasLock())lock.releaseLock();}
 }
